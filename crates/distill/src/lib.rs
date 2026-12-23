@@ -29,7 +29,7 @@ use crate::edit::{apply_span_edits, unified_diff, FileOutcome, RunOutcome, RunSu
 use impeccable_common::Io;
 use impeccable_core::registry::{filter_by_scopes, rule_scopes};
 use impeccable_detect::config::{
-    filter_detection_findings, read_detection_config, should_ignore_detection_file, DetectionConfig,
+    filter_detection_findings, find_config_root, read_detection_config, should_ignore_detection_file, DetectionConfig,
 };
 use impeccable_detect::design_system::{load_design_system_for_target, DesignSystemCache};
 use impeccable_detect::file_system::{uses_html_engine, walk_dir_reporting};
@@ -697,6 +697,20 @@ struct HtmlCrossFileInfo {
 pub fn execute(opts: &DistillOptions) -> Result<RunOutcome, String> {
     let mut detect_ctx = DetectContext::from_options(opts);
     let mut files_to_scan: Vec<PathBuf> = Vec::new();
+    // Match detect's per-file config lookup for explicit paths, walks and --changed.
+    let mut configs = HashMap::new();
+    let mut ignored = |path: &str| {
+        if !opts.config_enabled {
+            return false;
+        }
+        let root = find_config_root(path, &detect_ctx.cwd, &detect_ctx.home);
+        let config = if root == detect_ctx.cwd {
+            &detect_ctx.config
+        } else {
+            configs.entry(root.clone()).or_insert_with(|| read_detection_config(&root))
+        };
+        should_ignore_detection_file(path, &root, config)
+    };
     if opts.changed {
         let Some(changed_files) =
             impeccable_detect::changed::changed_ui_files(&detect_ctx.cwd, &detect_ctx.config.extensions)
@@ -705,7 +719,7 @@ pub fn execute(opts: &DistillOptions) -> Result<RunOutcome, String> {
         };
         for f in changed_files {
             let resolved = jsp::resolve(&detect_ctx.cwd, &[&f]);
-            if should_ignore_detection_file(&resolved, &detect_ctx.cwd, &detect_ctx.config) {
+            if ignored(&resolved) {
                 continue;
             }
             let p = PathBuf::from(&resolved);
@@ -737,7 +751,7 @@ pub fn execute(opts: &DistillOptions) -> Result<RunOutcome, String> {
                     return Err(err);
                 }
                 for f in walked {
-                    if should_ignore_detection_file(&f, &detect_ctx.cwd, &detect_ctx.config) {
+                    if ignored(&f) {
                         continue;
                     }
                     let fp = PathBuf::from(&f);
@@ -751,7 +765,7 @@ pub fn execute(opts: &DistillOptions) -> Result<RunOutcome, String> {
                     }
                 }
             } else if stat.is_file() {
-                if should_ignore_detection_file(&resolved, &detect_ctx.cwd, &detect_ctx.config) {
+                if ignored(&resolved) {
                     continue;
                 }
                 if is_supported_file(&resolved_path)
@@ -2733,6 +2747,34 @@ body { background: #0a0a16; color: #fff; }
 </body></html>"#;
         let (out_u, _) = process_source(unicode_html, "unicode-class.html", "html", Some(&all_allowed_rules()));
         assert!(out_u.contains("标题"), "unicode class edit must not panic and preserve unicode class: {out_u}");
+    }
+
+    #[test]
+    fn detect_fix_respects_nested_ignore_files_before_writing() {
+        let dir = std::env::temp_dir().join(format!("distill-nested-{}", std::process::id()));
+        let app = dir.join("app");
+        std::fs::create_dir_all(app.join(".impeccable")).unwrap();
+        std::fs::write(
+            app.join(".impeccable/config.json"),
+            r#"{"detector":{"ignoreFiles":["index.html"]}}"#,
+        )
+        .unwrap();
+        let page = app.join("index.html");
+        let html = r#"<style>.tight { font-size: 48px; letter-spacing: -0.09em; }</style><h2 class="tight">Reported tight display headline</h2>"#;
+        std::fs::write(&page, html).unwrap();
+        let mut opts = DistillOptions {
+            paths: vec![page.clone()],
+            cwd: Some(dir.clone()),
+            write: true,
+            ..Default::default()
+        };
+        assert_eq!(execute(&opts).unwrap().summary.files_scanned, 0);
+        opts.paths = vec![dir.clone()];
+        assert_eq!(execute(&opts).unwrap().summary.files_scanned, 0);
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), html);
+        opts.config_enabled = false;
+        assert_eq!(execute(&opts).unwrap().summary.files_changed, 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
